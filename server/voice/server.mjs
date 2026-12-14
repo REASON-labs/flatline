@@ -22,7 +22,7 @@ import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
-import { buildFilter, mergeEffects, FORMATS, PADDING } from "./chain.mjs";
+import { buildFilter, mergeEffects, readMeasured, FORMATS, PADDING } from "./chain.mjs";
 import { segments } from "./flatten.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -198,13 +198,14 @@ function synthesize(name, p, text, wavPath) {
   });
 }
 
+/** Run a command; resolves with the end of its stderr (loudnorm's first pass reports there). */
 function run(cmd, args) {
   return new Promise((resolve, reject) => {
     const c = spawn(cmd, args, { stdio: ["ignore", "ignore", "pipe"] });
     let err = "";
-    c.stderr.on("data", (d) => { err = (err + d).slice(-800); });
+    c.stderr.on("data", (d) => { err = (err + d).slice(-4000); });
     c.on("error", (e) => reject(new Error(`${cmd}: ${e.message}`)));
-    c.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`${cmd} exited ${code}: ${err.trim()}`))));
+    c.on("exit", (code) => (code === 0 ? resolve(err) : reject(new Error(`${cmd} exited ${code}: ${err.slice(-800).trim()}`))));
   });
 }
 
@@ -234,21 +235,29 @@ export async function render(presets, { text, preset = defaultPreset(presets), f
     // Edges (lead-in, fade, tail) are the service's own unless the preset (or a tune) sets them.
     const effects = mergeEffects(p.effects ?? {}, tune ?? {});
     const edges = ["leadIn", "fade", "tail"].some((k) => k in effects) ? {} : PADDING;
-    const filter = buildFilter({ ...edges, ...effects }, sampleRate(p.voice));
+    const rate = sampleRate(p.voice);
     const inputs = wavs.flatMap((w) => ["-i", w]);
-    const encode = ["-ac", "1", ...fmt.args, out];
-    if (wavs.length === 1) {
-      await run(FFMPEG, ["-hide_banner", "-loglevel", "error", "-y", ...inputs, "-af", filter, ...encode]);
-    } else {
-      // Each piece gets the silence its ending calls for, then they are joined and given the sound.
+    // Each piece gets the silence its ending calls for, then they are joined and given the sound.
+    const joined = (filter) => {
+      if (wavs.length === 1) return ["-af", filter];
       const pauses = pausesOf(p);
       const pad = pieces.map((piece, i) => i === pieces.length - 1 ? "anull" : `apad=pad_dur=${pauses[piece.pause].toFixed(3)}`);
       const graph = [
         ...pad.map((f, i) => `[${i}:a]${f}[p${i}]`),
         `${pad.map((_, i) => `[p${i}]`).join("")}concat=n=${pad.length}:v=0:a=1,${filter}[out]`,
       ].join(";");
-      await run(FFMPEG, ["-hide_banner", "-loglevel", "error", "-y", ...inputs, "-filter_complex", graph, "-map", "[out]", ...encode]);
-    }
+      return ["-filter_complex", graph, "-map", "[out]"];
+    };
+    // Two passes: measure the loudness, then apply one fixed gain to reach it (loudnorm on its
+    // own rides the gain through a clip, which pumps and can sound like peaking). If the
+    // measurement can't be read, one pass as before.
+    let measured = null;
+    try {
+      const report = await run(FFMPEG, ["-hide_banner", "-loglevel", "info", "-nostats", ...inputs, ...joined(buildFilter(effects, rate, "measure")), "-f", "null", "-"]);
+      measured = readMeasured(report);
+    } catch { measured = null; }
+    const filter = buildFilter({ ...edges, ...effects }, rate, measured ?? undefined);
+    await run(FFMPEG, ["-hide_banner", "-loglevel", "error", "-y", ...inputs, ...joined(filter), "-ac", "1", ...fmt.args, out]);
     return { audio: await readFile(out), type: fmt.type };
   } finally {
     await rm(dir, { recursive: true, force: true });

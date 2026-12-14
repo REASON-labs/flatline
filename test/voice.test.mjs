@@ -26,7 +26,7 @@ Object.assign(process.env, {
   PIPER_BIN: join(HERE, "fixtures/fake-piper.mjs"), FFMPEG_BIN: join(HERE, "fixtures/fake-ffmpeg.mjs"),
   FLATLINE_VOICES_DIR: work, FLATLINE_VOICE_PRESETS: join(work, "presets.json"), FLATLINE_VOICE_MAX_CHARS: "200", FLATLINE_VOICE_MAX_PIPERS: "2",
 });
-const { buildFilter, mergeEffects, FORMATS, PADDING } = await import("../server/voice/chain.mjs");
+const { buildFilter, mergeEffects, readMeasured, FORMATS, PADDING } = await import("../server/voice/chain.mjs");
 const { flatten, segments, MAX_SEGMENTS } = await import("../server/voice/flatten.mjs");
 const { createVoiceServer, loadPresets, cleanText, stopPipers, defaultPreset, piperKey, pausesOf, paceOf, withRequest, runningPipers } = await import("../server/voice/server.mjs");
 const { createSpeaker } = await import("../dist/server/index.js");
@@ -128,12 +128,43 @@ test("the edges: lead-in, fade and tail by default; a preset or a tune that sets
     return ff[ff.indexOf("-af") + 1];
   };
   const dflt = await ffOf({});
-  assert.match(dflt, /loudnorm=I=-16:TP=-1\.5:LRA=7,aresample=44100,areverse,afade=t=in:d=0\.04,areverse,adelay=250:all=1,apad=pad_dur=0\.15$/);
+  assert.match(dflt, /loudnorm=I=-16:TP=-1\.5:LRA=7:measured_I=-24\.1:.*:linear=true,aresample=44100,areverse,afade=t=in:d=0\.04,areverse,adelay=250:all=1,apad=pad_dur=0\.15$/);
   const off = await ffOf({ tune: { leadIn: 0, fade: 0, tail: 0 } });
   assert.doesNotMatch(off, /adelay|areverse|apad|aresample=44100/);
   const some = await ffOf({ tune: { leadIn: 500 } });
   assert.match(some, /adelay=500:all=1/);
   assert.doesNotMatch(some, /apad|areverse/);
+});
+
+test("readMeasured: loudnorm's first-pass numbers out of stderr; null when one is missing or not finite", () => {
+  const report = 'x\n[Parsed_loudnorm_0 @ 0x1]\n{\n\t"input_i" : "-24.10",\n\t"input_tp" : "-3.20",\n\t"input_lra" : "4.00",\n\t"input_thresh" : "-34.50",\n\t"output_i" : "-16.00",\n\t"target_offset" : "0.30"\n}\n';
+  assert.deepEqual(readMeasured(report), { input_i: -24.1, input_tp: -3.2, input_lra: 4, input_thresh: -34.5, target_offset: 0.3 });
+  assert.equal(readMeasured(report.replace('"-24.10"', '"-inf"')), null);
+  assert.equal(readMeasured(report.replace(/"target_offset" : "0.30"/, '"other" : "1"')), null);
+  assert.equal(readMeasured("no report"), null);
+  // Numbers only, clamped: a report can't put anything else into the filter.
+  const f = buildFilter({}, 22050, { input_i: -999, input_tp: -3.2, input_lra: 4, input_thresh: -34.5, target_offset: 0.3 });
+  assert.equal(f, "loudnorm=I=-16:TP=-1.5:LRA=7:measured_I=-99:measured_TP=-3.2:measured_LRA=4:measured_thresh=-34.5:offset=0.3:linear=true");
+  assert.equal(buildFilter({ leadIn: 250, drive: 2 }, 22050, "measure"), "volume=2dB,asoftclip=type=tanh,loudnorm=I=-16:TP=-1.5:LRA=7:print_format=json");
+});
+
+test("loudness in two passes: measure, then one fixed gain (linear); one pass if nothing is measured", async () => {
+  const last2 = async (body) => {
+    await fetch(`${url}/speak`, { method: "POST", body: JSON.stringify({ text: "Two passes.", format: "wav", ...body }) });
+    return (await calls()).filter((c) => c.ffmpeg).slice(-2).map((c) => c.ffmpeg);
+  };
+  const [measure, encode] = await last2({});
+  assert.deepEqual(measure.slice(-3), ["-f", "null", "-"]);
+  const mf = measure[measure.indexOf("-af") + 1];
+  assert.match(mf, /loudnorm=I=-16:TP=-1\.5:LRA=7:print_format=json$/);   // no edges while measuring
+  assert.match(encode[encode.indexOf("-af") + 1], /measured_I=-24\.1:measured_TP=-3\.2:measured_LRA=4:measured_thresh=-34\.5:offset=0\.3:linear=true/);
+  process.env.FAKE_NO_MEASURE = "1";
+  try {
+    const [, one] = await last2({});
+    const f = one[one.indexOf("-af") + 1];
+    assert.match(f, /loudnorm=I=-16:TP=-1\.5:LRA=7,/);
+    assert.doesNotMatch(f, /measured_|linear/);
+  } finally { delete process.env.FAKE_NO_MEASURE; }
 });
 
 test("refusals: empty, too long, unknown preset, unknown format, not JSON, wrong route", async () => {
@@ -233,8 +264,9 @@ test("a preset with flatten shapes the text before Piper; a request can turn it 
   // The pieces Piper was given for the last request: the lines after the one before's ffmpeg.
   const lastLine = async () => {
     const all = await calls();
-    const end = all.findLastIndex((c) => c.ffmpeg);
-    const start = all.slice(0, end).findLastIndex((c) => c.ffmpeg);
+    const encode = (c) => c.ffmpeg && c.ffmpeg.at(-1) !== "-"; // not loudnorm's measuring pass
+    const end = all.findLastIndex(encode);
+    const start = all.slice(0, end).findLastIndex(encode);
     return all.slice(start + 1, end).filter((c) => c.line).map((c) => c.line.text).join(" ");
   };
   await fetch(`${url}/speak`, { method: "POST", body: JSON.stringify({ text: "Listen up, you have work!", preset: "flat", format: "wav" }) });

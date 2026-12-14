@@ -43,8 +43,36 @@ export function mergeEffects(base = {}, tune = {}) {
   return out;
 }
 
-/** The ffmpeg -af value for these effects, for audio at `rate` Hz. */
-export function buildFilter(effects = {}, rate = 22050) {
+/** What loudnorm's first pass reports (print_format=json), as numbers. */
+const MEASURED = ["input_i", "input_tp", "input_lra", "input_thresh", "target_offset"];
+
+/**
+ * loudnorm's first-pass report, out of ffmpeg's stderr: the five numbers the second pass needs,
+ * or null if they aren't all there and finite (silence reads "-inf").
+ */
+export function readMeasured(stderr) {
+  const m = String(stderr).match(/\{[^{}]*"input_i"[^{}]*\}/g);
+  if (!m) return null;
+  let j;
+  try { j = JSON.parse(m[m.length - 1]); } catch { return null; }
+  const out = {};
+  for (const k of MEASURED) {
+    const n = Number(j[k]);
+    if (!Number.isFinite(n)) return null;
+    out[k] = n;
+  }
+  return out;
+}
+
+/**
+ * The ffmpeg -af value for these effects, for audio at `rate` Hz.
+ * `loudness` sets how loudnorm runs:
+ *   undefined  one pass: loudnorm rides the gain as it goes (it pumps on short clips)
+ *   "measure"  the first of two passes: everything up to loudnorm, which only reports (no edges)
+ *   { input_i, input_tp, input_lra, input_thresh, target_offset }  the second pass: one fixed
+ *              gain from what the first pass measured (linear), so the voice is never pumped
+ */
+export function buildFilter(effects = {}, rate = 22050, loudness) {
   const sr = Math.round(num(rate, 8000, 96000, 22050));
   const f = [];
 
@@ -77,7 +105,13 @@ export function buildFilter(effects = {}, rate = 22050) {
     if (delay > 0 && decay > 0) f.push(`aecho=0.9:0.9:${Math.round(delay)}:${r(decay, 2)}`);
   }
   // Always last: a steady level, whatever came before (and headroom so nothing clips).
-  f.push(`loudnorm=I=${r(num(effects.loudness, -30, -8, -16), 1)}:TP=-1.5:LRA=7`);
+  const norm = `loudnorm=I=${r(num(effects.loudness, -30, -8, -16), 1)}:TP=-1.5:LRA=7`;
+  if (loudness === "measure") { f.push(`${norm}:print_format=json`); return f.join(","); }
+  if (loudness && typeof loudness === "object") {
+    const v = (k, min, max) => r(num(loudness[k], min, max, 0), 2);
+    f.push(`${norm}:measured_I=${v("input_i", -99, 0)}:measured_TP=${v("input_tp", -99, 20)}:measured_LRA=${v("input_lra", 0, 99)}` +
+      `:measured_thresh=${v("input_thresh", -99, 0)}:offset=${v("target_offset", -99, 99)}:linear=true`);
+  } else f.push(norm);
 
   // Then the edges, which must not change the level: a fade on the last word, silence in front
   // and behind. (Reversing twice fades the end without needing to know how long it is.)
@@ -92,7 +126,8 @@ export function buildFilter(effects = {}, rate = 22050) {
 /** What each output format needs from ffmpeg, and the content type to answer with. */
 export const FORMATS = {
   m4a: { type: "audio/mp4", ext: "m4a", args: ["-c:a", "aac", "-b:a", "64k", "-movflags", "+faststart", "-f", "ipod"] },
-  mp3: { type: "audio/mpeg", ext: "mp3", args: ["-c:a", "libmp3lame", "-q:a", "5", "-f", "mp3"] },
+  // mp3 at -q:a 3 (about 80-100 kbps for one voice): -q:a 5 smeared the top end into a "swirl".
+  mp3: { type: "audio/mpeg", ext: "mp3", args: ["-c:a", "libmp3lame", "-q:a", "3", "-f", "mp3"] },
   ogg: { type: "audio/ogg", ext: "ogg", args: ["-c:a", "libopus", "-b:a", "32k", "-f", "ogg"] },
   wav: { type: "audio/wav", ext: "wav", args: ["-c:a", "pcm_s16le", "-f", "wav"] },
 };
