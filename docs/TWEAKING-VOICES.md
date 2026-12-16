@@ -50,7 +50,7 @@ sudo cp /etc/flatline/voice-presets.json /etc/flatline/voice-presets.json.bak
 | `compress` | `{ threshold, ratio }` | **Evens out loud and quiet.** A higher ratio (up to 20) is flatter and punchier; 1 turns it off. |
 | `drive` | 0–24 dB | **Grit.** Pushes into soft distortion. 0 is clean, 6 is rough, 12 is harsh. Above 12, words start to suffer. |
 | `echo` | `{ delay, decay }` | **A short slap**, "in the machine". A delay of 10–30 ms sounds metallic, longer sounds like a room. Decay 0 turns it off. |
-| `loudness` | −30 to −8 | **Overall level** (LUFS). −16 suits phones; −14 is louder. |
+| `loudness` | −30 to −8 | **Overall level** (LUFS). −16 suits phones; −14 is louder; −18 leaves more room for peaks under music. The server measures the line first, then sets the level with one steady gain, so it never rides the volume up and down. |
 | `leadIn` | 0–1000 ms | **Silence before the first word** (default 250). A phone's speaker wakes up late and eats the start otherwise. |
 | `fade` | 0–200 ms | **A fade at the end of the last word** (default 40), so it doesn't stop on a click. |
 | `tail` | 0–1000 ms | **Silence after the last word** (default 150), so the player doesn't cut the end. |
